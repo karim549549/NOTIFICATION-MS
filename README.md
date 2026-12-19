@@ -8,7 +8,7 @@ The same design is implemented in more than one language from one shared spec.
 
 The design, the reasons behind it and the trade-offs are written up in full:
 
-**[A notification service is not an SDK](https://dev.to/karimkhaled/a-notification-service-is-not-an-sdk-ic1)**
+**[A notification service is not an SDK](https://dev.to/karimkhaled/a-notification-service-is-not-an-sdk-ic1)** on dev.to, also on [Medium](https://medium.com/@karimkhaled549/a-notification-service-is-not-an-sdk-c082ed4c5ba0).
 
 It covers the envelope, the consumer and dead-letter queue, ingestion, the dispatcher, the Nightcrawler and the full system.
 
