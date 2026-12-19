@@ -29,7 +29,7 @@ async placeOrder(@Body() dto: PlaceOrderDto, @CurrentUser() user: User) {
 }
 ```
 
-This is fine for 100 users, and it is fine for 1,000. It stops working at 1,000,000, because the request now waits for **three third parties**:
+This is fine for 100 users, and it is fine for 1,000. At 1,000,000 something is always slow or down, and the request now waits for **three third parties** you do not control:
 
 - **The request is blocked** for as long as the providers take. When one is slow, checkout is slow.
 - **A provider outage becomes your outage.** The order was saved and the card was charged, then the email call failed. Did the request fail? Should the customer pay again?
@@ -44,7 +44,7 @@ So when your users grow and you need to unblock the request, you need a sending 
 
 **It is a post office, not a business.** It takes an *envelope*, delivers it, and never asks why. So it:
 
-- **knows nothing about your business:** it never hears the word *order*, only *what* to say, *to whom* and in *which language*
+- **does not depend on your business:** it never loads an order, a user or a setting. It does know a *catalogue* of notifications, where a key such as `order_confirmed` maps to a template, but only as names. The envelope carries *what* to say, *to whom* and in *which language*
 - **never looks anything up:** no call to a profile service for an address or a language, because a profile outage must not become a notification outage
 - **needs no new code for a new notification:** only a new definition
 
@@ -52,7 +52,7 @@ And whatever happens around it, it has to be reliable. Each promise comes with t
 
 - **The caller never waits.** *Event-driven messaging*: the producer states a fact and moves on. See [notifications as events](#notifications-as-events)
 - **Nothing accepted is lost.** *Durable queues* and *atomic storage*: messages survive restarts, and everything one message needs is stored together or not at all. See [ingestion](#ingestion) and [the Nightcrawler](#the-nightcrawler)
-- **Repeats are harmless.** *At-least-once delivery* and *idempotency*: a message may arrive twice, so storing it twice changes nothing
+- **Repeats are harmless at intake.** *At-least-once delivery* and *idempotency*: a message may arrive twice, so storing it twice changes nothing. Sending to a provider is still at-least-once, as [the dispatcher](#delivery-guarantees) explains
 - **Failures are retried politely, and hopeless ones are parked.** *Backoff* and *dead-letter queues*. See [the consumer](#the-consumer)
 - **Load is shared, and a dead worker costs nothing.** *Workers* and *leases*: many workers claim from one queue, and a claim expires if its worker dies. See [the dispatcher](#the-dispatcher)
 
@@ -80,7 +80,9 @@ Producers stay ignorant of everything after the channel: which provider sends th
 
 The channel can be synchronous, such as {an HTTP call, a gRPC call, etc.}, or asynchronous, such as {a message queue, an event log, etc.}, and the two can be combined. Which one to use depends on your requirements, and choosing is outside the topic of this article. The most popular for notifications is asynchronous, because the producer publishes and moves on even while the service is slow or down. The illustration uses **RabbitMQ**, and **Kafka** would work as well.
 
-**The channel itself can fail.** It does not happen often, but it does: a broker outage, a hosted plan that runs out of quota, a network split, a gRPC call that errors out. When it does, the message never reaches the service, and nobody sees it, because nothing was sent in the first place. Depending on what the notification was, a lost receipt or a lost reset code can cost real money. We will go through this in depth in [the Nightcrawler](#the-nightcrawler).
+**The channel itself can fail.** It does not happen often, but it does: a broker outage, a hosted plan that runs out of quota, a network split, a gRPC call that errors out. When it does, the message never reaches the service, and nobody sees it, because nothing was sent in the first place. Depending on what the notification was, a lost receipt or a lost reset code can cost real money.
+
+There is a quieter version of the same problem on the producer's side: **the business change and the event are two separate writes.** The order is saved, and then the event is published. If the process dies in between, or the publish fails, the order exists and the event never does. This is the *dual-write problem*, and the established fix is the [transactional outbox](https://microservices.io/patterns/data/transactional-outbox.html): write the event to the producer's own database in the same transaction as the business change, and publish it from there. [The Nightcrawler](#the-nightcrawler) builds on the same idea.
 
 Now the producer and the consumer need to agree on a message. Take the order service telling the notification service that an order is confirmed. One event, but many people need to hear about it, each in their own way: the customer who bought it, the supplier who has to prepare it, the inventory team who has to reserve the stock, and the delivery man who has to pick it up. That means several emails, to several audiences, over several channels.
 
@@ -248,11 +250,13 @@ So you can start processing right away, and you will not lose track of anything.
 - **A record of every request.** *Did the customer get the receipt?* A broker cannot be searched or counted, and a table can. You can build your own dashboard over it, to track requests one by one or as a group.
 - **Time control.** A message scheduled for next week, or a retry in 30 minutes, is awkward as a broker timer and is one column in a table.
 - **Control over sending.** {Rate limits, priorities, opt-outs, etc.} are easy to apply over stored rows, and the dispatcher can grow to add them later.
-- **Cost.** Keeping rows is usually cheaper than keeping the same messages in broker queues.
+- **Cost.** Keeping rows can be cheaper than keeping the same messages in broker queues, depending on your provider and your volume. Measure it for your case.
 
 If you need one of them, add the step. If you need none, skip it and keep the simple path:
 
 ![Two paths from the queue to the providers. Queue only: the consumer parses and prepares, and workers send. With a database: ingestion prepares and stores, and a dispatcher sends from the database](docs/diagrams/ingestion-two-paths.png)
+
+**What the table costs.** It is not free. Workers *poll* it, so a new row waits a moment before it is picked up, and at very high volume the claim query and the cleanup of finished rows become real work for the database. A broker pushes messages to workers as they arrive and is built for throughput. If every second counts, as with {OTP codes, chat messages, etc.}, or the volume is very high, the queue-only path may serve you better.
 
 The step does two jobs, and they are separate: **preparing** the envelope and **storing** it. You can do the first without the second.
 
@@ -264,18 +268,36 @@ This is the place to decide the shape of the work: process the envelope as a sin
 
 In this demo the step is minimal. It splits the audiences and recipients into batches, and each channel has a cap on how many recipients one batch can hold, because providers limit this. For example, {a bulk email provider that accepts up to 1,000 recipients per call, etc.}.
 
-From the NestJS version, simplified. First the recipients are cleaned, then they are cut into batches the provider accepts:
+From the NestJS version, simplified. First the recipients are cleaned:
 
 ```ts
 toRecipients(channel: Channel, recipients: Recipient[] = []): DeliveryRecipient[] {
   const unique = new Map<string, DeliveryRecipient>();
   for (const recipient of recipients) {
     const to = recipient.to.trim();
-    const address = channel === Channel.Email ? to.toLowerCase() : to;   // same address, one send
-    unique.set(address, { address, locale: recipient.locale, personalization: recipient.data });
+    const address = channel === Channel.Email ? to.toLowerCase() : to;
+    unique.set(address, {                      // the last entry for an address wins
+      address,
+      locale: recipient.locale,
+      cc: recipient.cc?.map((cc) => ({ address: cc })),
+      bcc: recipient.bcc?.map((bcc) => ({ address: bcc })),
+      personalization: recipient.data,
+      sendAt: recipient.sendAt ? new Date(recipient.sendAt) : undefined,
+    });
   }
   return [...unique.values()];
 }
+```
+
+A batch carries one locale and one send time, so the recipients are grouped first, and then each group is cut into batches the provider accepts:
+
+```ts
+const groups = new Map<string, DeliveryRecipient[]>();
+for (const recipient of recipients) {
+  const key = `${recipient.locale}|${recipient.sendAt ?? sendAt ?? ''}`;
+  groups.set(key, [...(groups.get(key) ?? []), recipient]);
+}
+const batches = [...groups.values()].flatMap((group) => cutByAddresses(group, limit));
 
 cutByAddresses(recipients: DeliveryRecipient[], limit: number): DeliveryRecipient[][] {
   const batches: DeliveryRecipient[][] = [];
@@ -283,13 +305,13 @@ cutByAddresses(recipients: DeliveryRecipient[], limit: number): DeliveryRecipien
   let addresses = 0;
 
   for (const recipient of recipients) {
-    const weight = 1 + (recipient.cc?.length ?? 0) + (recipient.bcc?.length ?? 0);
-    if (current.length > 0 && addresses + weight > limit) {   // the provider's cap
+    const weight = 1 + (recipient.cc?.length ?? 0) + (recipient.bcc?.length ?? 0);   // copies count too
+    if (current.length > 0 && addresses + weight > limit) {                           // the provider's cap
       batches.push(current);
       current = [];
       addresses = 0;
     }
-    current.push(recipient);
+    current.push(recipient);       // a recipient is never split, so one over the cap gets its own batch
     addresses += weight;
   }
   if (current.length > 0) batches.push(current);
@@ -334,13 +356,23 @@ decide(attempts: number, permanent: boolean, now: Date): DeliveryRetryDecision {
 }
 ```
 
+The worker also has to tell a **temporary** failure from a **permanent** one, and the transport does it. In this demo the email transport treats a bad template, and any error the mail library marks as permanent, as permanent, and everything else as temporary. With a real provider the usual split is {an invalid address or a rejected request as permanent; a timeout, a rate limit or a server error as temporary, etc.}.
+
+The delay in `decide` grows exponentially, but it has no **jitter**. If a provider goes down and a thousand batches fail together, they all retry in the same second and can knock it down again. Adding a small random spread to each delay avoids that ([AWS explains why](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/)). This demo does not do it.
+
 **The dispatcher is also where provider quirks live.** For example, some email providers currently fail a whole batch when one address in it is bad. A dispatcher can handle that by splitting the failed batch in half and retrying each half, until the bad address is cornered and the rest are sent. That is a limit of today's providers, and it may go away if they start reporting which addresses failed, so you retry only those. This demo does not need it, because its email transport sends one recipient per batch.
+
+### Delivery guarantees
+
+A **lease** protects against a dead worker, and it has a cost. If a worker is only *slow* and its lease runs out in the middle of a send, another worker claims the same batch and sends it again. So keep the lease longer than the slowest send you expect (this demo's default is 120 seconds). Recording a result is guarded too: a batch can only be marked sent or failed while it is still *sending*, so a late worker cannot overwrite a batch that is already finished.
+
+This is one case of a bigger rule. The worker sends, and then it marks the batch as sent. If it dies between the two, the batch is sent again. A provider cannot take part in our transaction, so **no design can promise exactly-once delivery to a provider**. What you can promise is **at-least-once**, and you make a repeat rare and harmless. This demo passes the batch id to the provider as an idempotency key, which helps only if the provider honors one.
 
 > **A note on dead rows.** A batch that ends as *dead* stays in the table with its last error, so the table works as a dead-letter queue. What you do with those rows is a preference: put a **dashboard** over them, or query the database directly to see what went wrong and re-trigger them, by hand, on a schedule or by a rule. I do the first in some cases and not in others. This demo has no dashboard.
 
 ## The Nightcrawler
 
-Now you have a notification microservice, and there is one more point I want to add. It happens rarely, but I have met it in my own experience with notification microservices: **what if the channel between the services itself breaks?** A broker outage, a plan that runs out of quota, a network split. If producers publish straight to it, every notification sent during the outage is lost, and nobody finds out until someone asks where an email went.
+Now you have a notification microservice, and there is one more point I want to add. It happens rarely, but I have met it in my own experience with notification microservices: **what if the channel between the services itself breaks?** We saw it in [the channel](#the-channel): the message never arrives, and nobody notices.
 
 This is where the **Nightcrawler** comes in.
 
@@ -354,9 +386,19 @@ This is where the **Nightcrawler** comes in.
 
 **A circuit breaker, as a bonus.** In some cases the same idea lets you add a **circuit breaker** on the producer side: when the channel stops responding, stop publishing to it, since the envelope is already stored and the Nightcrawler will catch up later. That offloads work from the server. Instead of sending message after message for hours while every one of them fails, the producer stops trying, and loses nothing.
 
+**What it guarantees, and what it does not:**
+
+- **Eventually, not instantly.** An envelope the channel dropped is republished the next time the Nightcrawler runs, so the delay can be as long as its interval. It is a safety net, not a second path for time-critical messages.
+- **Only if the first write is safe.** The producer must store the envelope in the *same transaction* as the business change. Storing it in a separate step brings the dual-write gap back.
+- **It checks arrival, not delivery.** It asks whether the notification service *received* the envelope, not whether the email was sent. After that, the dispatcher takes over.
+- **Late can be wrong.** An OTP code republished hours later is useless. Give such envelopes an expiry, and let the Nightcrawler drop what is too old.
+- **Repeats are possible, and safe.** It may republish something that was still in flight, and the service skips a `messageId` it has already stored. The order between messages is not preserved.
+
 **Trade-off:** an extra write and a table to clean up for every notification, and a lookup endpoint on the notification microservice.
 
-**Not built yet:** the producer-side table, the Nightcrawler and the lookup endpoint. Producers are outside this repository, so this describes what they should do.
+**Not built in this demo:** the producer-side table, the Nightcrawler and the lookup endpoint. Producers are outside this repository, so this describes what they should do.
+
+*In the diagram, dashed shapes are proposed and not built in this demo.*
 
 > **A note on where it lives.** Here the Nightcrawler runs inside the notification microservice, so it is coupled to it. You could move it out into a separate **management unit** that looks after the channels across the whole platform. That is a more complex system, with one more layer between all the services, and it is rarely introduced. I have never met a case where it was useful, maybe because I have not worked at that scale. So this is a limitation of the design, and I would start with the simple version.
 
@@ -365,6 +407,18 @@ This is where the **Nightcrawler** comes in.
 Put together, one notification travels through several services, and every stop has a way to fail without losing it:
 
 ![The full system: other microservices store each envelope and publish it to a message broker. The consumer parses it and either hands it to ingestion, sends a temporary failure to a retry queue, or parks a permanent failure in the dead-letter queue. Ingestion stores the request in the database, the dispatcher claims batches from it and sends them to the providers, and the Nightcrawler republishes envelopes that never arrived](docs/diagrams/full-system.png)
+
+*Dashed shapes are proposed and not built in this demo.*
+
+## Limitations
+
+- **Sending is at-least-once.** A provider can receive the same batch twice, as [the dispatcher](#delivery-guarantees) explains.
+- **A database queue has limits.** Polling adds a small delay, and at very high volume the claim query and the cleanup need attention.
+- **The Nightcrawler is not built.** It also runs on an interval, needs producers to store envelopes transactionally, and is not for time-critical messages.
+- **Everything must be in the envelope.** The service looks nothing up, so the envelope carries every value it needs, and values can go stale while it waits.
+- **Attachments are inline.** This demo puts them in the envelope as base64, which I recommend against.
+- **Retries have no jitter,** and dead rows have no dashboard.
+- **SMS, WhatsApp and push only log.** Email is the one channel wired to a real transport.
 
 ## Wrapping up
 
@@ -376,6 +430,8 @@ Everything in this article answers one question: **what happens when something f
 - **Keep a second copy** with the producer, so an outage of the channel loses nothing.
 
 Every piece is optional. Start simple, and add a piece when you meet the failure it protects against.
+
+**What is established, and what is my choice.** Most of this is established practice: the [transactional outbox](https://microservices.io/patterns/data/transactional-outbox.html), the [idempotent consumer](https://microservices.io/patterns/communication-style/idempotent-consumer.html), [competing consumers](https://learn.microsoft.com/en-us/azure/architecture/patterns/competing-consumers), [dead-letter queues](https://www.rabbitmq.com/docs/dlx), retries with backoff and [jitter](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/), the [circuit breaker](https://martinfowler.com/bliki/CircuitBreaker.html), and a table used as a queue with [`FOR UPDATE SKIP LOCKED`](https://www.postgresql.org/docs/current/sql-select.html). The shape of the envelope, the optional ingestion step and the Nightcrawler are my own choices. Treat them as a starting point, not as rules.
 
 ---
 
