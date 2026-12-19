@@ -48,13 +48,13 @@ So when your users grow and you need to unblock the request, you need a sending 
 - **never looks anything up:** no call to a profile service for an address or a language, because a profile outage must not become a notification outage
 - **needs no new code for a new notification:** only a new definition
 
-And whatever happens around it, it has to be reliable. Each promise comes with the concept that keeps it, and a link to where this service does it:
+And whatever happens around it, it has to be reliable. Each promise comes with the concept that keeps it, and where it applies:
 
 - **The caller never waits.** *Event-driven messaging*: the producer states a fact and moves on. See [notifications as events](#notifications-as-events)
-- **Nothing accepted is lost.** *Durable queues* and *atomic storage*: messages survive restarts, and everything one message needs is stored together or not at all. See [the queues](#the-queues-and-why-there-are-several) and [one transaction](#everything-from-one-message-in-one-transaction)
-- **Repeats are harmless.** *At-least-once delivery* and *idempotency*: a message may arrive twice, so storing it twice changes nothing. See [publish first, acknowledge second](#publish-first-acknowledge-second) and [idempotent intake](#idempotent-intake)
-- **Failures are retried politely, and hopeless ones are parked.** *Backoff* and *dead-letter queues*. See [deciding between retry and dead-letter](#deciding-between-retry-and-dead-letter)
-- **Load is shared, and a dead worker costs nothing.** *Workers* and *leases*: many workers claim from one queue, and a claim expires if its worker dies. See [PostgreSQL as the delivery queue](#postgresql-as-the-delivery-queue) and [leases](#leases-instead-of-locks)
+- **Nothing accepted is lost.** *Durable queues* and *atomic storage*: messages survive restarts, and everything one message needs is stored together or not at all. See [ingestion](#ingestion) and [the Nightcrawler](#the-nightcrawler)
+- **Repeats are harmless.** *At-least-once delivery* and *idempotency*: a message may arrive twice, so storing it twice changes nothing
+- **Failures are retried politely, and hopeless ones are parked.** *Backoff* and *dead-letter queues*. See [the consumer](#the-consumer)
+- **Load is shared, and a dead worker costs nothing.** *Workers* and *leases*: many workers claim from one queue, and a claim expires if its worker dies. See [the dispatcher](#the-dispatcher)
 
 There is a working demo of it in more than one language, TypeScript with [NestJS](nestjs) and [Go](go), built from one [specification](spec) to show that the idea does not belong to a language or a framework.
 
@@ -74,21 +74,13 @@ The roles are simple:
 - the **consumer** is the notification service, which takes those events
 - the **channel** is whatever carries them from one to the other
 
-```mermaid
-flowchart LR
-    O[Order service] -->|order confirmed| C[Channel]
-    A[Auth service] -->|password reset requested| C
-    P[Payment service] -->|payment failed| C
-    C --> N[Notification service]
-```
-
 Producers stay ignorant of everything after the channel: which provider sends the email, how often it retries, whether SMS is even enabled.
 
 ### The channel
 
 The channel can be synchronous, such as {an HTTP call, a gRPC call, etc.}, or asynchronous, such as {a message queue, an event log, etc.}, and the two can be combined. Which one to use depends on your requirements, and choosing is outside the topic of this article. The most popular for notifications is asynchronous, because the producer publishes and moves on even while the service is slow or down. The illustration uses **RabbitMQ**, and **Kafka** would work as well.
 
-**The channel itself can fail.** It does not happen often, but it does: a broker outage, a hosted plan that runs out of quota, a network split, a gRPC call that errors out. When it does, the message never reaches the service, and nobody sees it, because nothing was sent in the first place. Depending on what the notification was, a lost receipt or a lost reset code can cost real money. We will go through this in depth in [When the broker itself is down](#when-the-broker-itself-is-down).
+**The channel itself can fail.** It does not happen often, but it does: a broker outage, a hosted plan that runs out of quota, a network split, a gRPC call that errors out. When it does, the message never reaches the service, and nobody sees it, because nothing was sent in the first place. Depending on what the notification was, a lost receipt or a lost reset code can cost real money. We will go through this in depth in [the Nightcrawler](#the-nightcrawler).
 
 Now the producer and the consumer need to agree on a message. Take the order service telling the notification service that an order is confirmed. One event, but many people need to hear about it, each in their own way: the customer who bought it, the supplier who has to prepare it, the inventory team who has to reserve the stock, and the delivery man who has to pick it up. That means several emails, to several audiences, over several channels.
 
@@ -143,7 +135,7 @@ So I prefer **one envelope per request**. Confirming an order is a single envelo
 | **Recipients** | `to`, `locale`, `cc`, `bcc`, `data` per channel | Who receives it, in which language, with personal values on top |
 | **Timing** | `sendAt` | For the whole audience, or for one recipient |
 
-Notice what is **not** in it: no user id to look up, no template id (in this demo), no provider name. The producer sends the values to show, and the service never has to ask anyone anything. That is the post office principle in practice. The reasons and trade-offs are in [one event in](#one-event-in-not-one-call-per-channel).
+Notice what is **not** in it: no user id to look up, no template id (in this demo), no provider name. The producer sends the values to show, and the service never has to ask anyone anything. That is the post office principle in practice.
 
 The handler from the introduction now ends like this:
 
@@ -178,7 +170,7 @@ Here I took the simple route and put the file in the envelope as base64. I would
 
 ## The consumer
 
-The message has been published, and now the notification service takes over. The consumer takes it from the channel and **parses** it with the shared schema. If it parses, the consumer hands it to the **ingestion** service, which is covered in the next section.
+The message has been published, and now the notification service takes over. The consumer takes it from the channel and **parses** it with the shared schema. If it parses, the consumer hands it on. In the simplest case that is the sender itself, and in this demo it is an **ingestion** step, covered in the next section.
 
 But a message can fail, at parsing or later, for many reasons:
 
@@ -196,11 +188,6 @@ But a message can fail, at parsing or later, for many reasons:
 
 > A **dead-letter queue** (DLQ) is a queue where failed messages are parked instead of lost.
 
-```mermaid
-flowchart LR
-    C[Consumer] -->|failed| D[Dead-letter queue]
-```
-
 **Why it matters:**
 
 - **Nothing disappears.** The failed message is kept with everything needed to understand it.
@@ -210,6 +197,8 @@ flowchart LR
 ### Combining the two
 
 **Or combine them.** This is the most popular pattern, and the one I use in most cases. Decide whether the reason is permanent. If it is, push the message straight to the dead-letter queue. If it is not, keep retrying.
+
+![The consumer reads a message and acknowledges it when it is stored. When it fails, a permanent failure or used-up retries go to the dead-letter queue, and anything else goes to a retry queue and back to the main queue after a delay](docs/diagrams/consumer-decision.png)
 
 This is illustration code, simplified from the NestJS version:
 
@@ -246,290 +235,150 @@ decide(attempt: number, permanent: boolean): EnvelopeRetryDecision {
 
 ## Ingestion
 
-The consumer does one more thing: it calls the **ingestion** service, and from there on the consumer is only a messenger. Ingestion is where the service starts processing the envelope, and its first job is simple: **store the request as it came** in the database, so that from this point nothing depends on the broker anymore.
+Once the consumer has parsed a message, it is ready to send, and **in most use cases you can stop here**. The consumer parses it and a worker picks it up and sends it. That works because most message queues already give you what the rest of this article needs:
 
-### Why store it instead of sending it
+- **Many workers on one queue.** Add as many consumers as you want, and each message goes to one of them, such as {a RabbitMQ queue, a Kafka consumer group, an SQS queue, etc.}
+- **Retries.** A failed message comes back after a delay.
+- **A dead-letter queue.** What can never succeed is kept and not lost, as in the last section.
 
-This is the real difference between an SDK call and a notification service. An SDK call does the work **now**, inside the request. Ingestion **stores the work and does it later**, and that one choice gives us:
+So you can start processing right away, and you will not lose track of anything. A step that adds nothing would be redundant and would not belong in this demo, so here is what the extra step brings, and each of these is something a plain queue does not do by itself:
 
-- **Asynchronous.** Nothing is bound to the moment the message arrived. The consumer finishes quickly, and sending happens at its own pace.
-- **Resilient.** A failed send loses nothing, because the request is already stored. We can process it as many times as we need.
-- **History.** Every request stays, with what was asked, when, and what happened to it.
+- **Prepared envelopes.** Batching, filters and user settings are applied once, in the service.
+- **State per send.** One envelope can mean several sends. If the second one fails and the whole message is retried, the first recipient gets it twice. Keeping the state of each send in its own row means only the failed one is retried. Without a database you can instead split the envelope into one message per send, which works too.
+- **A record of every request.** *Did the customer get the receipt?* A broker cannot be searched or counted, and a table can. You can build your own dashboard over it, to track requests one by one or as a group.
+- **Time control.** A message scheduled for next week, or a retry in 30 minutes, is awkward as a broker timer and is one column in a table.
+- **Control over sending.** {Rate limits, priorities, opt-outs, etc.} are easy to apply over stored rows, and the dispatcher can grow to add them later.
+- **Cost.** Keeping rows is usually cheaper than keeping the same messages in broker queues.
 
-**Do you need a database for this?** Not necessarily. Many systems keep the work in a queue and let it retry there, since most modern queues support retries and come with a dashboard. That works. I prefer my own database and my own dashboard over the requests, for three reasons:
+If you need one of them, add the step. If you need none, skip it and keep the simple path:
 
-- **Visibility.** I can track which requests failed and which succeeded, one by one or as a group.
-- **Room to grow.** The dispatcher works over the stored requests, and later it can add {scheduling, priorities, filters, etc.}, which a queue does not give you.
-- **Cost.** Keeping rows in a database is usually cheaper than keeping the same messages in broker queues.
+![Two paths from the queue to the providers. Queue only: the consumer parses and prepares, and workers send. With a database: ingestion prepares and stores, and a dispatcher sends from the database](docs/diagrams/ingestion-two-paths.png)
+
+The step does two jobs, and they are separate: **preparing** the envelope and **storing** it. You can do the first without the second.
 
 ### The pre-processing step
 
-Storing is only half of it. Between the stored request and the [**dispatcher**](#postgresql-as-the-delivery-queue), which sends it and is the next section, there is a step where the envelope is prepared. Any {pipe, method, rule, etc.} that has to manipulate the envelope before it is ready to send belongs here.
+Between the consumer and the sender there is a step where the envelope is **prepared**. Any {pipe, method, rule, etc.} that has to manipulate the envelope before it is ready to send belongs here.
 
 This is the place to decide the shape of the work: process the envelope as a single unit, or split it into **batches**. Doing it here has one big advantage: it is encapsulated **once, in the service**, instead of being repeated by every service that sends a notification.
 
 In this demo the step is minimal. It splits the audiences and recipients into batches, and each channel has a cap on how many recipients one batch can hold, because providers limit this. For example, {a bulk email provider that accepts up to 1,000 recipients per call, etc.}.
 
+From the NestJS version, simplified. First the recipients are cleaned, then they are cut into batches the provider accepts:
+
+```ts
+toRecipients(channel: Channel, recipients: Recipient[] = []): DeliveryRecipient[] {
+  const unique = new Map<string, DeliveryRecipient>();
+  for (const recipient of recipients) {
+    const to = recipient.to.trim();
+    const address = channel === Channel.Email ? to.toLowerCase() : to;   // same address, one send
+    unique.set(address, { address, locale: recipient.locale, personalization: recipient.data });
+  }
+  return [...unique.values()];
+}
+
+cutByAddresses(recipients: DeliveryRecipient[], limit: number): DeliveryRecipient[][] {
+  const batches: DeliveryRecipient[][] = [];
+  let current: DeliveryRecipient[] = [];
+  let addresses = 0;
+
+  for (const recipient of recipients) {
+    const weight = 1 + (recipient.cc?.length ?? 0) + (recipient.bcc?.length ?? 0);
+    if (current.length > 0 && addresses + weight > limit) {   // the provider's cap
+      batches.push(current);
+      current = [];
+      addresses = 0;
+    }
+    current.push(recipient);
+    addresses += weight;
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
+```
+
+For the envelope shown earlier, the result is one stored request and three batches, which the [dispatcher](#the-dispatcher) then sends:
+
+![One envelope is stored as a request, then split into three batches: customer email, customer push and merchant email, which go to the dispatcher](docs/diagrams/ingestion-batches.png)
+
 Real systems usually put more logic here, such as {sandbox filters, user settings, etc.}. If users have settings, for example a user who opted out of email, this is where I prefer to apply them: the envelope is filtered once, before anything is queued for sending.
 
-## Features
+## The dispatcher
 
-- Event intake over RabbitMQ with delayed retries and a dead-letter queue
-- Four channels behind interfaces: email, SMS, WhatsApp and push
-- Typed, localized emails from HTML templates
-- A Postgres-backed delivery queue with priorities, leases and exponential backoff
-- Scheduled delivery and a sandbox mode that stores without sending
-- Health checks and Sentry error reporting
+The request is stored and prepared, so now it is time for the **dispatcher**: the workers that pick the batches up and send them.
 
-The service has no business API. It takes work from the queue, and the only HTTP endpoints are `/health` and `/health/ready`.
+### The table is also the queue
 
-## Design decisions
+The table that holds the prepared batches doubles as the **queue** the workers read from. How rows are picked is up to you: order them, filter them and hold them back with any rule you can express over their columns, such as {priority, send time, channel, retry delay, etc.}. For example, you might send an OTP code before an order confirmation. This demo orders by priority and send time.
 
-### One event in, not one call per channel
+A worker claims the due rows in one statement, in whatever order you defined. Two guards keep that safe with many workers: rows another worker has claimed are skipped, and every claim is a **lease** that expires, so a worker that dies does not hold its rows forever.
 
-A producer says *what happened* and who should hear about it. This service decides how it is stored and delivered.
+### Workers
 
-**Why:** producers stay unaware of providers, batching and retries. Changing any of those touches one service instead of every producer.
+Most languages can run work in parallel or concurrently, and you use what yours gives you. In Go that is **goroutines**. In NestJS, which runs on Node, the demo simulates it with a **worker class**, the dispatcher: a few pollers that each loop, claim a handful of batches, send them in parallel, and wait when there is nothing to do. How many run, and how many batches each claims, are settings.
 
-**Trade-off:** producers and this service must agree on the message shape.
+For each batch the worker uses the delivery module to send it and track the result. It marks the batch *sent*, or records the failure and asks the retry policy what to do. That is the same retry-or-park idea as in the consumer, one layer down: a temporary failure is retried later with a growing delay, and a permanent one, or too many attempts, ends as *dead*.
 
-### No shared database
+This is illustration code, simplified from the NestJS version:
 
-**Services share messages, never tables.**
-
-**Why:** each service can change its schema on its own, and one being slow or down does not take the others with it.
-
-A producer still has its own problem: saving an order and publishing the event are two steps, and one can fail without the other. The usual answer is a **transactional outbox in the producer's own database**, for example with `@nestjs/outbox`:
-
-```
-order service                                   notification service
-[own database: order + outbox row]
-        relay --publish--> RabbitMQ --consume--> [own database]
+```ts
+const batches = await this.deliveryService.dequeue(batchSize, leaseSeconds);
+await Promise.all(batches.map((batch) => this.deliver(batch)));   // send, then mark sent or failed
 ```
 
-A producer is not part of this repository. It must publish the envelope itself as the message body, so `@nestjs/outbox` would need a small custom transport, and `messageId` must be a UUID that stays the same when republished.
-
-### When the broker itself is down
-
-RabbitMQ protects against this service being down. It does not protect against **RabbitMQ being down**, or refusing messages because a hosted plan ran out of quota. If producers publish straight to it, every notification sent during the outage is lost, and nobody finds out until someone asks where an email went. A real outage of this kind has lasted days.
-
-The fix is to **never make the broker the only copy**:
-
-```mermaid
-flowchart LR
-    A[Producer service] -->|1. store envelope| O[(Producer database: envelope table)]
-    A -->|2. publish| Q[(RabbitMQ)]
-    Q --> N[Notification service]
-    C[Nightly collector] -->|3. which of these arrived?| N
-    C -->|republish what did not| Q
-    C -->|delete what arrived| O
+```ts
+decide(attempts: number, permanent: boolean, now: Date): DeliveryRetryDecision {
+  if (permanent || attempts >= maxAttempts) return { outcome: 'dead' };
+  const delay = Math.min(baseDelayMs * 2 ** (attempts - 1), maxDelayMs);   // 30 s, 1 min, 2 min, ...
+  return { outcome: 'retry', nextAttemptAt: new Date(now.getTime() + delay) };
+}
 ```
 
-1. **Before publishing, the producer stores the envelope** in its own database, in a table shaped like this service's `notification_request` table. If the broker refuses the publish, the envelope is still there.
-2. **A scheduled collector**, a control unit that runs for example every night, reads the producer's stored envelopes and asks this service which of them it has received, over HTTP or gRPC. Matching is by `messageId`.
-3. For envelopes that arrived, the collector deletes the producer's copy. For the rest, it publishes them again. This is safe because intake already skips a `messageId` it has stored.
+**The dispatcher is also where provider quirks live.** For example, some email providers currently fail a whole batch when one address in it is bad. A dispatcher can handle that by splitting the failed batch in half and retrying each half, until the bad address is cornered and the rest are sent. That is a limit of today's providers, and it may go away if they start reporting which addresses failed, so you retry only those. This demo does not need it, because its email transport sends one recipient per batch.
 
-This is the same idea as the outbox above, with one difference: the outbox relay publishes continuously, while the collector is a slower safety net that catches what the first attempt and the broker's own retries missed.
+> **A note on dead rows.** A batch that ends as *dead* stays in the table with its last error, so the table works as a dead-letter queue. What you do with those rows is a preference: put a **dashboard** over them, or query the database directly to see what went wrong and re-trigger them, by hand, on a schedule or by a rule. I do the first in some cases and not in others. This demo has no dashboard.
 
-**Trade-off:** an extra write and a table to clean up for every notification, and a lookup endpoint on this service.
+## The Nightcrawler
 
-**Not built yet:** the producer-side table, the collector, and the lookup endpoint here. Producers are outside this repository, so this describes what they should do.
+Now you have a notification microservice, and there is one more point I want to add. It happens rarely, but I have met it in my own experience with notification microservices: **what if the channel between the services itself breaks?** A broker outage, a plan that runs out of quota, a network split. If producers publish straight to it, every notification sent during the outage is lost, and nobody finds out until someone asks where an email went.
 
-### The queues, and why there are several
+This is where the **Nightcrawler** comes in.
 
-With the default settings the service declares **five queues**:
+![A producer stores each envelope in its own database before publishing, and the Nightcrawler republishes the ones that did not arrive](docs/diagrams/broker-outage-collector.png)
 
-| Queue | Consumed by | Purpose |
-|---|---|---|
-| `notification-envelope-queue` | this service | New messages |
-| `….retry.30000` | nobody | Wait 30 seconds, then go back |
-| `….retry.300000` | nobody | Wait 5 minutes, then go back |
-| `….retry.1800000` | nobody | Wait 30 minutes, then go back |
-| `…-dlq` | nobody | Parked for a person to inspect |
+1. **The producer also stores the request before sending it**, in its own table. The envelope now lives in more than one place, and not only in the channel.
+2. **The Nightcrawler** is a cron service, or any periodic function, that runs whenever the system has idle time. It reads the producers' stored envelopes and asks the notification microservice which of them reached it, matching by `messageId`. The notification microservice manages that lookup.
+3. For the envelopes that reached it, the Nightcrawler deletes the producer's copy. For the difference, the ones that did not, it sends them again, so the notification microservice processes them. This is safe because the service skips a `messageId` it has already stored.
 
-```mermaid
-flowchart LR
-    M[main queue] -->|temporary failure| R[retry queue]
-    R -->|TTL expires| M
-    M -->|permanent failure or retries used up| D[dead-letter queue]
-```
+**What it buys you.** More resilience over the channel itself. You are no longer coupled to whatever channel you use, because when it breaks, nothing is lost.
 
-Only **one** of them is a dead-letter queue (DLQ) in the usual sense. The retry queues use RabbitMQ's dead-lettering feature for a different job: *as a timer*.
+**A circuit breaker, as a bonus.** In some cases the same idea lets you add a **circuit breaker** on the producer side: when the channel stops responding, stop publishing to it, since the envelope is already stored and the Nightcrawler will catch up later. That offloads work from the server. Instead of sending message after message for hours while every one of them fails, the producer stops trying, and loses nothing.
 
-Nothing consumes a retry queue, so a message sits there until its time to live runs out. RabbitMQ then "dead-letters" it, and the routing key points back at the main queue.
+**Trade-off:** an extra write and a table to clean up for every notification, and a lookup endpoint on the notification microservice.
 
-**Why not requeue immediately?** If the database is down, an immediate requeue fails again at once, thousands of times, and burns CPU and logs.
+**Not built yet:** the producer-side table, the Nightcrawler and the lookup endpoint. Producers are outside this repository, so this describes what they should do.
 
-**Why one retry queue per delay?** RabbitMQ only expires messages from the head of a queue. In a shared queue, a 30 minute message at the front would hold back a 30 second message behind it.
+> **A note on where it lives.** Here the Nightcrawler runs inside the notification microservice, so it is coupled to it. You could move it out into a separate **management unit** that looks after the channels across the whole platform. That is a more complex system, with one more layer between all the services, and it is rarely introduced. I have never met a case where it was useful, maybe because I have not worked at that scale. So this is a limitation of the design, and I would start with the simple version.
 
-**Why a separate dead-letter queue?** Without it, a message that can never succeed either loops for ever or is thrown away. Parking it keeps the evidence, and it can be republished once the cause is fixed.
+## The full system
 
-### Deciding between retry and dead-letter
+Put together, one notification travels through several services, and every stop has a way to fail without losing it:
 
-**Why:** bad JSON stays bad however often it is read. Postgres error classes 22 (invalid data) and 23 (constraint violation) are the same: the data is wrong, not the moment. Everything else, such as a lost connection, deserves another try.
+![The full system: other microservices store each envelope and publish it to a message broker. The consumer parses it and either hands it to ingestion, sends a temporary failure to a retry queue, or parks a permanent failure in the dead-letter queue. Ingestion stores the request in the database, the dispatcher claims batches from it and sends them to the providers, and the Nightcrawler republishes envelopes that never arrived](docs/diagrams/full-system.png)
 
-The attempt number travels with the message in an `x-attempt` header, so any instance can continue where another stopped.
+## Wrapping up
 
-### Publish first, acknowledge second
+Everything in this article answers one question: **what happens when something fails halfway?** A notification is not something a request should do. It is something that has to *eventually happen*.
 
-**Why:** acknowledging removes the original. If that happened before the broker confirmed the copy, a crash in between would lose the message. The opposite order can at worst duplicate it, and duplicates are handled below.
+- **Publish one event** and move on, instead of calling providers inside the request.
+- **Park what can never succeed**, and retry the rest.
+- **Store the work** so that nothing depends on the broker, if your use case needs it.
+- **Keep a second copy** with the producer, so an outage of the channel loses nothing.
 
-### Idempotent intake
+Every piece is optional. Start simple, and add a piece when you meet the failure it protects against.
 
-A unique key on `(message_id, audience)` means a redelivered message is skipped.
+---
 
-```sql
-INSERT INTO notification_request (message_id, audience, ...)
-VALUES ($1, $2, ...)
-ON CONFLICT DO NOTHING
-RETURNING id;
-```
+**The code.** It is illustrated with **NestJS** (TypeScript), and the same service is also written in **Go** from the same specification: [NestJS](nestjs) · [Go](go) · [Specification](spec)
 
-No row back means this message was already stored, so intake stops there.
-
-**Why:** brokers deliver *at least once*. Making the database enforce uniqueness is safe even when two instances process the same message at the same moment, which a "check, then insert" would not be.
-
-### Everything from one message in one transaction
-
-The request and the batches for every channel are committed together.
-
-**Why:** there is never a state where the email was queued but the SMS was forgotten. Writing to the database and then publishing to a second queue could fail between the two steps.
-
-### PostgreSQL as the delivery queue
-
-Email batches are rows, and dispatcher loops claim them in one statement:
-
-```sql
-UPDATE outbound_batch AS b
-   SET status = 'sending',
-       attempts = b.attempts + 1,
-       locked_until = now() + make_interval(secs => $lease)
-  FROM (
-    SELECT id FROM outbound_batch
-     WHERE channel = ANY($channels)
-       AND ((status = 'pending' AND next_attempt_at <= now())
-         OR (status = 'sending' AND locked_until < now()))
-     ORDER BY priority DESC, next_attempt_at
-     LIMIT $limit
-       FOR UPDATE SKIP LOCKED
-  ) AS due
- WHERE b.id = due.id
-RETURNING b.id;
-```
-
-**Why a table and not a second queue?**
-
-- The batches are created in the same transaction as the notification, so no second system has to be kept in step.
-- `SKIP LOCKED` lets many loops and instances claim work without blocking each other or taking the same batch.
-- Status, attempts and the last error can be inspected and requeued with plain SQL.
-- Priority and scheduled sending are just columns in the query.
-
-**Trade-off:** it relies on polling, and it would not match a dedicated broker at very high throughput. Partial indexes keep the query over due work small.
-
-### Leases instead of locks
-
-The row lock above lasts only for that statement. After it, the claim is the `locked_until` time.
-
-**Why:** a network call can take a minute, and holding a transaction open that long ties up connections. If a process dies mid-send, its lease expires and another loop picks the batch up.
-
-**Trade-off:** a send that outlives its lease can happen twice. Provider timeouts must stay well under the lease (`DISPATCHER_LEASE_SECONDS`, 120 by default), so the SMTP ones are short.
-
-### Errors are classified, not just retried
-
-A channel adapter says what kind of failure happened, and the dispatcher decides what to do:
-
-| The adapter reports | Meaning | Action |
-|---|---|---|
-| A temporary error | Temporary | Retry with exponential backoff, capped |
-| A permanent error | Retrying cannot help | Mark `dead` |
-
-This is the **second place failed work can end up**, and it is separate from the RabbitMQ dead-letter queue:
-
-| | What failed | Where it waits |
-|---|---|---|
-| `…-dlq` queue | The message could not be stored | RabbitMQ |
-| `dead` status | It was stored, but the email could not be sent | `outbound_batch` table |
-
-**Why two:** after intake succeeds the message is acknowledged and gone from RabbitMQ. From then on the database row is the only record of the work, so the failure is recorded there.
-
-### One interface per channel
-
-**Why:** queueing, retries and scheduling are the same for every channel; only the last step differs. Adding a provider means writing one adapter.
-
-SMS, WhatsApp and push use a stand-in that logs the batch and sends nothing. Each adapter states how many recipients one call may carry.
-
-### One typed email per notification
-
-Each notification has its own typed email: a subject, a template and the data they need.
-
-**Why:** the parts of one email sit together, and a notification without an email is caught before it runs.
-
-**Why template files:** templates stay plain HTML files that are easy to edit, values are escaped by default, and a second file provides the Arabic version with a right-to-left layout. It runs in strict mode, so a missing value fails the send instead of mailing a blank.
-
-**Why one recipient per email batch:** every email is personalized and sent on its own, so a retry never resends the ones that already went out.
-
-Set `SMTP_URL` to send real mail. Without it, emails are logged without their body.
-
-### Layers: services, handlers, policies
-
-- **Services** orchestrate a use case.
-- **Query handlers** read and write data.
-- **Validation handlers** reject bad input.
-- **Policies** make decisions, such as retry or give up.
-
-**Why:** the rules that matter are plain classes with no database or network, so they can be tested directly and changed in one place.
-
-**Trade-off:** more files than a small service strictly needs.
-
-### Logging
-
-One rule decides the level:
-
-| Level | Meaning | Sent to Sentry |
-|---|---|---|
-| `error` | A person has to act: a dead batch, a dead-lettered message, rejected credentials | Yes |
-| `warn` | Expected trouble that the system handles: a retry, a lost connection | No |
-| `log` | Normal events | No |
-
-**Why:** if retries raised alerts, the alerts would be noise and people would stop reading them.
-
-**Logs carry identifiers, not contents.**
-
-**Why:** the ids are enough to find the row, and no address or message body is written to the logs.
-
-**Database errors are rewritten before they are printed or reported.**
-
-**Why:** Postgres quotes the rejected values in its error message, so a duplicate key error can put a user's data into the logs. The message is replaced rather than filtered, keeping only the code, the constraint and the stack frames.
-
-### Fail fast on configuration
-
-All environment variables are **validated at startup**.
-
-**Why:** a missing or contradictory setting stops the deployment immediately instead of failing later in production.
-
-## Technology choices
-
-Shared by every implementation. Language-specific choices are in each folder.
-
-| Technology | Why |
-|---|---|
-| PostgreSQL | Transactions, `SKIP LOCKED`, partial indexes and JSONB in one store |
-| RabbitMQ | Acknowledgements, time to live and dead-lettering for work queues |
-
-## Known limitations
-
-- **SMS, WhatsApp and push are not connected to a provider.** Their batches are logged and marked sent.
-- **No user preferences or authentication.** The producer decides who receives what, and there is nothing to call but the health checks.
-- **Delivery is at least once.** If a send succeeds but recording it keeps failing, it can be sent again.
-- **Producers are not included.** The contracts are what they would use.
-- **A broker outage can still lose messages.** The producer-side copy and the collector described under "When the broker itself is down" are not implemented, and this service has no lookup endpoint for them yet.
-
-## Getting started
-
-Start PostgreSQL, RabbitMQ and a test mail server:
-
-```bash
-docker compose up -d
-```
-
-Then follow the README of an implementation: [TypeScript with NestJS](nestjs) or [Go](go). Both follow the same [specification](spec). Sent emails appear at http://localhost:8025.
+**Open for discussion.** This is a starter template, not a finished product. I would like to hear **what we missed**, **what the system could benefit from**, and **how the template could be improved**, and contributions are welcome. [Open an issue or a pull request](https://github.com/karim549549/NOTIFICATION-MS/issues), or leave a comment on the article.
