@@ -1,0 +1,25 @@
+{
+  "order_confirmed": {
+    "data": { "orderNumber": "string", "total": "string", "link": "string" },
+    "priority": 500,
+    "audiences": {
+      "customer": ["email", "push"],
+      "merchant": ["email"]
+    }
+  },
+  "payment_failed": {
+    "data": { "orderNumber": "string", "reason": "string", "retryLink": "string" },
+    "priority": 800,
+    "audiences": {
+      "customer": ["email", "sms", "push"],
+      "admin": ["email"]
+    }
+  },
+  "password_reset": {
+    "data": { "resetLink": "string", "expiresInMinutes": "number" },
+    "priority": 900,
+    "audiences": {
+      "customer": ["email", "sms", "whatsapp"]
+    }
+  }
+}

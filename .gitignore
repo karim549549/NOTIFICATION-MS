@@ -1,16 +1,16 @@
-/dist
-/node_modules
-/build
-/coverage
+dist/
+node_modules/
+build/
+coverage/
+bin/
 .env
 .env.*
 !.env.example
 *.log
-.DS_Store
-.idea
-.vscode/*
-
 *.tsbuildinfo
+.DS_Store
+.idea/
+.vscode/*
 
 .agents/
 .claude/
