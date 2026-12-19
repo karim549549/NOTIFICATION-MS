@@ -1,43 +1,276 @@
-# NOTIFICATION-MS
+# A notification service is not an SDK
 
-A notification microservice implemented in more than one language from a single design. Other services publish one event, and this service delivers it by email, SMS, WhatsApp or push.
+The first email your app sends takes three lines of code. The millionth one can **take your checkout down**.
 
-It is built around one question: **what happens when something fails halfway?** A broker restarts, a provider times out, a process dies mid-send, or the same message arrives twice. Most of the decisions below answer it.
+Think about what a modern app does besides its real job: a receipt, a password reset, a *your payment failed*, an SMS code, a push notification. Sending messages is so common that nobody designs it. You install the provider's SDK and call it right where the event happens, inside the *API handler*:
 
-## Implementations
+```ts
+@Post('orders')
+async placeOrder(@Body() dto: PlaceOrderDto, @CurrentUser() user: User) {
+  const order = await this.orders.create(user.id, dto);
+  await this.payments.charge(order);
 
-| Language | Folder | Status |
-|---|---|---|
-| TypeScript (NestJS) | [nestjs](nestjs) | Working |
-| Go | [go](go) | Working |
+  // Notifications, inside the request.
+  await this.emailProvider.send({
+    to: user.email,
+    template: 'order-confirmed',
+    data: { orderNumber: order.number, total: order.total },
+  });
+  await this.smsProvider.send({
+    to: user.phone,
+    body: `Order ${order.number} confirmed`,
+  });
+  await this.pushProvider.send({
+    token: user.deviceToken,
+    title: 'Order confirmed',
+  });
 
-Both follow the same [specification](spec) and run against the same RabbitMQ and PostgreSQL, each with its own database and queues. Black-box [conformance tests](conformance) are planned.
+  return order;
+}
+```
 
-## Contents
+This is fine for 100 users, and it is fine for 1,000. It stops working at 1,000,000, because the request now waits for **three third parties**:
 
-- [Architecture](#architecture)
-- [Features](#features)
-- [Design decisions](#design-decisions)
-- [Technology choices](#technology-choices)
-- [Known limitations](#known-limitations)
-- [Getting started](#getting-started)
+- **The request is blocked** for as long as the providers take. When one is slow, checkout is slow.
+- **A provider outage becomes your outage.** The order was saved and the card was charged, then the email call failed. Did the request fail? Should the customer pay again?
+- **Retries are your problem.** Every service that sends a notification needs its own retry, timeout and duplicate handling.
+- **Providers leak everywhere.** Changing one means touching every service that imported its SDK.
 
-## Architecture
+> A notification is not something a request should do. It is something that has to *eventually happen*, even when things fail halfway.
+
+So when your users grow and you need to unblock the request, you need a sending service that is both faster and more reliable. This is where a **notification microservice** comes in. Other services stop calling providers. They publish **one event** that says what happened and who should hear about it, and move on. The notification service takes it from there: it stores the work, retries it, and delivers it by email, SMS, WhatsApp or push.
+
+## The ideal notification microservice
+
+**It is a post office, not a business.** It takes an *envelope*, delivers it, and never asks why. So it:
+
+- **knows nothing about your business:** it never hears the word *order*, only *what* to say, *to whom* and in *which language*
+- **never looks anything up:** no call to a profile service for an address or a language, because a profile outage must not become a notification outage
+- **needs no new code for a new notification:** only a new definition
+
+And whatever happens around it, it has to be reliable. Each promise comes with the concept that keeps it, and a link to where this service does it:
+
+- **The caller never waits.** *Event-driven messaging*: the producer states a fact and moves on. See [notifications as events](#notifications-as-events)
+- **Nothing accepted is lost.** *Durable queues* and *atomic storage*: messages survive restarts, and everything one message needs is stored together or not at all. See [the queues](#the-queues-and-why-there-are-several) and [one transaction](#everything-from-one-message-in-one-transaction)
+- **Repeats are harmless.** *At-least-once delivery* and *idempotency*: a message may arrive twice, so storing it twice changes nothing. See [publish first, acknowledge second](#publish-first-acknowledge-second) and [idempotent intake](#idempotent-intake)
+- **Failures are retried politely, and hopeless ones are parked.** *Backoff* and *dead-letter queues*. See [deciding between retry and dead-letter](#deciding-between-retry-and-dead-letter)
+- **Load is shared, and a dead worker costs nothing.** *Workers* and *leases*: many workers claim from one queue, and a claim expires if its worker dies. See [PostgreSQL as the delivery queue](#postgresql-as-the-delivery-queue) and [leases](#leases-instead-of-locks)
+
+There is a working demo of it in more than one language, TypeScript with [NestJS](nestjs) and [Go](go), built from one [specification](spec) to show that the idea does not belong to a language or a framework.
+
+> **A note on the word *ideal*.** This is a **starter template**, not what usually ships. Real systems change it: some add a list of settings to the envelope, and `priority` here is only one idea of how to set it. Others override settings on the service's side by business rules, such as {raising or lowering a priority, forcing sandbox mode, applying a consumer's own preferences, etc.}. That means the service knows about the business, and it is no longer a pure sender. Start from the ideal, and change what your use case needs.
+
+The design follows what I have met as a software developer, and some of these problems happened to me on websites I work on. Underneath all of it is one question: **what happens when something fails halfway?** A broker restarts, a provider times out, a process dies mid-send, or the same message arrives twice. Most of the decisions below answer it.
+
+## Notifications as events
+
+There are several ways to decouple a request from sending a notification, and the most popular is to be **event-driven**. You treat the notification as an *event*: a fact such as {*order confirmed*, *password reset requested*, etc.}. The request fires it, and its job is done. It does not wait for the result, and the rest of the system reacts on its own.
+
+Firing an event does not require microservices. Most frameworks let you fire one inside a single monolithic project and handle it in the same process. In this article the notification is a **separate microservice**, so the events have to cross from one service to another, and that takes messaging.
+
+The roles are simple:
+
+- a **producer** is a service that fires an event, and its job is done: the order service knows an order was confirmed, the auth service knows someone asked to reset a password, the payment service knows a card was declined
+- the **consumer** is the notification service, which takes those events
+- the **channel** is whatever carries them from one to the other
 
 ```mermaid
 flowchart LR
-    P[Producer services] -->|one envelope per event| Q[(RabbitMQ)]
-    Q --> I[Ingestion]
-    Q -.retry / dead letter.-> Q
-    I -->|one transaction| DB[(PostgreSQL)]
-    DB --> D[Dispatcher loops]
-    D --> E[Email]
-    D --> S[SMS]
-    D --> W[WhatsApp]
-    D --> N[Push]
+    O[Order service] -->|order confirmed| C[Channel]
+    A[Auth service] -->|password reset requested| C
+    P[Payment service] -->|payment failed| C
+    C --> N[Notification service]
 ```
 
-Intake and sending are separate on purpose. Intake only records what has to happen, so it stays fast and does not depend on any provider being up. Sending reads that record at its own pace.
+Producers stay ignorant of everything after the channel: which provider sends the email, how often it retries, whether SMS is even enabled.
+
+### The channel
+
+The channel can be synchronous, such as {an HTTP call, a gRPC call, etc.}, or asynchronous, such as {a message queue, an event log, etc.}, and the two can be combined. Which one to use depends on your requirements, and choosing is outside the topic of this article. The most popular for notifications is asynchronous, because the producer publishes and moves on even while the service is slow or down. The illustration uses **RabbitMQ**, and **Kafka** would work as well.
+
+**The channel itself can fail.** It does not happen often, but it does: a broker outage, a hosted plan that runs out of quota, a network split, a gRPC call that errors out. When it does, the message never reaches the service, and nobody sees it, because nothing was sent in the first place. Depending on what the notification was, a lost receipt or a lost reset code can cost real money. We will go through this in depth in [When the broker itself is down](#when-the-broker-itself-is-down).
+
+Now the producer and the consumer need to agree on a message. Take the order service telling the notification service that an order is confirmed. One event, but many people need to hear about it, each in their own way: the customer who bought it, the supplier who has to prepare it, the inventory team who has to reserve the stock, and the delivery man who has to pick it up. That means several emails, to several audiences, over several channels.
+
+That is the contract between the two services. We call it the **envelope**.
+
+## The envelope
+
+In most of the cases I have met, a service has plenty of other things to manage, so the code that sends a notification should be as small as possible. You should not have to fire several events just to get one order confirmation to every audience.
+
+So I prefer **one envelope per request**. Confirming an order is a single envelope that defines who gets what, when, and on which channel:
+
+```jsonc
+{
+  // 1. Identity: what this message is
+  "messageId": "6f1f6f0e-5a49-4a43-9f3a-0f5f0a1f2b3c",
+  "key": "order_confirmed",
+  "occurredAt": "2026-12-19T10:00:00Z",
+
+  // 2. Settings: how the whole message is handled
+  "settings": { "priority": 500, "sandbox": false },
+
+  // 3. Audiences: who hears about it, each with their own content
+  "audiences": {
+    "customer": {
+      // 3a. Content: the values to show, and any files
+      "data": { "orderNumber": "A-100", "total": "10.00", "link": "https://shop.test/orders/A-100" },
+      "attachments": [{ "content": "<base64>", "filename": "invoice.pdf", "type": "application/pdf" }],
+
+      // 3b. Recipients: per channel, with their own locale and extras
+      "recipients": {
+        "email": [{ "to": "customer@example.com", "locale": "en", "cc": ["accounts@example.com"] }],
+        "push": [{ "to": "device-token-1", "locale": "ar" }]
+      },
+
+      // 3c. Timing: send later instead of now
+      "sendAt": "2026-12-19T18:00:00Z"
+    },
+    "merchant": {
+      "data": { "orderNumber": "A-100", "total": "10.00", "link": "https://shop.test/merchant/A-100" },
+      "recipients": { "email": [{ "to": "shop@example.com", "locale": "en" }] }
+    }
+  }
+}
+```
+
+| Category | Fields | Why it is there |
+|---|---|---|
+| **Identity** | `messageId`, `key`, `occurredAt` | `messageId` makes a repeated message recognizable, `key` names the notification, `occurredAt` says when the event happened |
+| **Settings** | `priority`, `sandbox` | How urgent it is, and whether to store it without sending |
+| **Audience** | `customer`, `merchant`, `admin` | One event can speak to several groups, each with its own content |
+| **Content** | `data`, `attachments` | The values to show. The service looks nothing up |
+| **Recipients** | `to`, `locale`, `cc`, `bcc`, `data` per channel | Who receives it, in which language, with personal values on top |
+| **Timing** | `sendAt` | For the whole audience, or for one recipient |
+
+Notice what is **not** in it: no user id to look up, no template id (in this demo), no provider name. The producer sends the values to show, and the service never has to ask anyone anything. That is the post office principle in practice. The reasons and trade-offs are in [one event in](#one-event-in-not-one-call-per-channel).
+
+The handler from the introduction now ends like this:
+
+```ts
+@Post('orders')
+async placeOrder(@Body() dto: PlaceOrderDto, @CurrentUser() user: User) {
+  const order = await this.orders.create(user.id, dto);
+  await this.payments.charge(order);
+
+  await this.events.publish(orderConfirmed, { order, user });   // one envelope, then done
+
+  return order;
+}
+```
+
+### Templates
+
+Templates can live in the service or at the provider, and that changes what the envelope carries.
+
+- **In the service** ({Handlebars, Mustache, etc.}): the envelope carries only the `key`, which the service maps to a template. For example, in NestJS each notification can be a mail class registered under its key, and this demo does it that way. There is no template id.
+- **At the provider** ({a SendGrid template, an SMS provider's stored template, etc.}): the provider owns the text, so the headache of building it is gone. The envelope then carries a **template id**, which the service passes to the provider with the request.
+
+Each has a cost. Owning the templates makes your code heavier: you handle the HTML and the engine, and a real notification service can end up with 500 or 1,000 email templates. In return, typed mail classes can fail at **compile time** when a variable the template needs is missing. Keeping templates at the provider takes those files out of your codebase, but you lose that check, so a wrong variable only shows up when the message is sent.
+
+### Attachments
+
+In most real systems, files are not sent inside the envelope. The producer uploads them to cloud storage such as {S3, Azure Blob Storage, etc.}, and the envelope carries only the **URL or key**, so messages stay small. What the service does with it depends on the case: put just the link in the email or SMS, since big attachments make an email heavy and more likely to land in spam, or download the file and attach it when it has to arrive with the email, like an invoice.
+
+Here I took the simple route and put the file in the envelope as base64. I would recommend against it, but whether a storage service is worth it depends on your use case.
+
+> **A note on the shared contract.** The envelope schema and the list of notifications usually live in a **shared package**, for example {a Zod schema, a JSON Schema file, etc.} published to {npm, a private registry, etc.}, that producers and the consumer both install. Producers get a typed builder, and the consumer parses with the same schema. This is my preferred approach, but it depends on your architecture.
+
+## The consumer
+
+The message has been published, and now the notification service takes over. The consumer takes it from the channel and **parses** it with the shared schema. If it parses, the consumer hands it to the **ingestion** service, which is covered in the next section.
+
+But a message can fail, at parsing or later, for many reasons:
+
+- the body is not valid JSON, or does not match the schema
+- it names a notification, an audience or a channel this service does not know
+- the database is down when the service tries to store it
+
+**What happens to it then?** Dropping it would put us back where we started: a failure that nobody sees and nobody can retry, exactly like an SDK call that failed inside a request. So there are two options.
+
+**Option 1: keep retrying until it succeeds.** This is simple, but it keeps the server under load until every message has succeeded, whatever the reason it failed. If the reason is *permanent*, such as {bad JSON, an unknown key, etc.}, trying again consumes resources for nothing, because the answer will never change. You can use any retry technique, such as {an immediate requeue, delayed retries with backoff, etc.}, and the problem stays.
+
+**Option 2: park it in a dead-letter queue.** The failed message goes to a separate queue instead of being retried, and it waits there. Nothing is lost, but nothing fixes itself either, and even a failure that would have passed a minute later needs a person.
+
+### The dead-letter queue
+
+> A **dead-letter queue** (DLQ) is a queue where failed messages are parked instead of lost.
+
+```mermaid
+flowchart LR
+    C[Consumer] -->|failed| D[Dead-letter queue]
+```
+
+**Why it matters:**
+
+- **Nothing disappears.** The failed message is kept with everything needed to understand it.
+- **A broken message cannot loop.** Without a place to park it, a message that can never succeed is read again and again, or thrown away.
+- **You decide later.** You can fix the cause first, and retry afterwards.
+
+### Combining the two
+
+**Or combine them.** This is the most popular pattern, and the one I use in most cases. Decide whether the reason is permanent. If it is, push the message straight to the dead-letter queue. If it is not, keep retrying.
+
+This is illustration code, simplified from the NestJS version:
+
+```ts
+try {
+  const envelope = this.parse(message);          // JSON, then the shared schema
+  await this.ingestionService.ingest(envelope);  // store it
+} catch (error) {
+  await this.onFailure(channel, message, error, messageId);
+  return;
+}
+channel.ack(message);
+```
+
+A small policy decides whether the failure is permanent, and what to do next:
+
+```ts
+classify(error: unknown): EnvelopeFailure {
+  if (error instanceof ZodError) {
+    return { permanent: true, reason: 'schema-validation' };
+  }
+  const permanent =
+    error instanceof SyntaxError ||
+    error instanceof InvalidEnvelopeException ||
+    isPermanentDatabaseError(error);
+  return { permanent, reason: permanent ? 'permanent-failure' : 'intake-failure' };
+}
+
+decide(attempt: number, permanent: boolean): EnvelopeRetryDecision {
+  if (permanent || attempt > this.delays.length) return { outcome: 'dead' };
+  return { outcome: 'retry', delayMs: this.delays[attempt - 1] };
+}
+```
+
+## Ingestion
+
+The consumer does one more thing: it calls the **ingestion** service, and from there on the consumer is only a messenger. Ingestion is where the service starts processing the envelope, and its first job is simple: **store the request as it came** in the database, so that from this point nothing depends on the broker anymore.
+
+### Why store it instead of sending it
+
+This is the real difference between an SDK call and a notification service. An SDK call does the work **now**, inside the request. Ingestion **stores the work and does it later**, and that one choice gives us:
+
+- **Asynchronous.** Nothing is bound to the moment the message arrived. The consumer finishes quickly, and sending happens at its own pace.
+- **Resilient.** A failed send loses nothing, because the request is already stored. We can process it as many times as we need.
+- **History.** Every request stays, with what was asked, when, and what happened to it.
+
+**Do you need a database for this?** Not necessarily. Many systems keep the work in a queue and let it retry there, since most modern queues support retries and come with a dashboard. That works. I prefer my own database and my own dashboard over the requests, for three reasons:
+
+- **Visibility.** I can track which requests failed and which succeeded, one by one or as a group.
+- **Room to grow.** The dispatcher works over the stored requests, and later it can add {scheduling, priorities, filters, etc.}, which a queue does not give you.
+- **Cost.** Keeping rows in a database is usually cheaper than keeping the same messages in broker queues.
+
+### The pre-processing step
+
+Storing is only half of it. Between the stored request and the [**dispatcher**](#postgresql-as-the-delivery-queue), which sends it and is the next section, there is a step where the envelope is prepared. Any {pipe, method, rule, etc.} that has to manipulate the envelope before it is ready to send belongs here.
+
+This is the place to decide the shape of the work: process the envelope as a single unit, or split it into **batches**. Doing it here has one big advantage: it is encapsulated **once, in the service**, instead of being repeated by every service that sends a notification.
+
+In this demo the step is minimal. It splits the audiences and recipients into batches, and each channel has a cap on how many recipients one batch can hold, because providers limit this. For example, {a bulk email provider that accepts up to 1,000 recipients per call, etc.}.
+
+Real systems usually put more logic here, such as {sandbox filters, user settings, etc.}. If users have settings, for example a user who opted out of email, this is where I prefer to apply them: the envelope is filtered once, before anything is queued for sending.
 
 ## Features
 
@@ -60,21 +293,9 @@ A producer says *what happened* and who should hear about it. This service decid
 
 **Trade-off:** producers and this service must agree on the message shape.
 
-### Notification definitions as a shared contract
-
-Each notification is declared once. The samples are listed in [spec/notifications.json](spec/notifications.json), and each implementation declares them in its own language.
-
-Three samples cover the options: `order_confirmed`, `payment_failed` and `password_reset`.
-
-In a microservice system this code belongs in a **shared package** that producers and this service both install. Here each implementation keeps its own copy, to stay self-contained.
-
-**Why:** a producer gets type checking and an envelope builder instead of hand-writing JSON, and both sides read the same definition. The service still validates every message, because a producer may be running an older version of the package.
-
-**Why no template or entity ids:** a definition says what a notification is, not how a provider stores it. The producer sends the values to show, and this service never looks anything up.
-
 ### No shared database
 
-Services share messages, never tables.
+**Services share messages, never tables.**
 
 **Why:** each service can change its schema on its own, and one being slow or down does not take the others with it.
 
@@ -92,7 +313,7 @@ A producer is not part of this repository. It must publish the envelope itself a
 
 RabbitMQ protects against this service being down. It does not protect against **RabbitMQ being down**, or refusing messages because a hosted plan ran out of quota. If producers publish straight to it, every notification sent during the outage is lost, and nobody finds out until someone asks where an email went. A real outage of this kind has lasted days.
 
-The fix is to never make the broker the only copy:
+The fix is to **never make the broker the only copy**:
 
 ```mermaid
 flowchart LR
@@ -114,30 +335,9 @@ This is the same idea as the outbox above, with one difference: the outbox relay
 
 **Not built yet:** the producer-side table, the collector, and the lookup endpoint here. Producers are outside this repository, so this describes what they should do.
 
-### Attachments travel inside the envelope, for now
-
-An envelope can carry files as base64, up to 20 MiB for one audience. This was chosen because attachments are rare, and it keeps the first version simple: one message holds everything.
-
-It is not how most modern systems do it. Files make messages large, and a large message costs memory in the broker and in every retry copy. It also adds a size check that every consumer has to repeat.
-
-The usual design is an **object store** such as S3:
-
-1. The producer uploads the file and puts only its **key** in the envelope.
-2. This service downloads the file when it sends the email, not at intake.
-
-**Why:** messages stay small, and the producer's upload can be retried on its own. Access to the file can be limited to a short-lived link or a role.
-
-**Trade-off:** a second system to run, and a new failure to handle: the file may be missing or the store may be down at send time. That is a temporary failure for the retry rules above, or a permanent one if the key does not exist.
-
-**Not built yet.** The 20 MiB limit and the inline attachments stay until this is done.
-
-### RabbitMQ for intake
-
-**Why:** producers can publish while this service is down or slow, and nothing is lost. The work is a queue of tasks that each need an acknowledgement, a retry and a dead-letter path, which is what a broker like RabbitMQ is designed for. A log such as Kafka would add partitions and offsets for a replay ability this service does not need.
-
 ### The queues, and why there are several
 
-With the default settings the service declares five queues:
+With the default settings the service declares **five queues**:
 
 | Queue | Consumed by | Purpose |
 |---|---|---|
@@ -154,7 +354,7 @@ flowchart LR
     M -->|permanent failure or retries used up| D[dead-letter queue]
 ```
 
-Only **one** of them is a dead-letter queue in the usual sense. The retry queues use RabbitMQ's dead-lettering feature for a different job: as a timer.
+Only **one** of them is a dead-letter queue (DLQ) in the usual sense. The retry queues use RabbitMQ's dead-lettering feature for a different job: *as a timer*.
 
 Nothing consumes a retry queue, so a message sits there until its time to live runs out. RabbitMQ then "dead-letters" it, and the routing key points back at the main queue.
 
@@ -293,17 +493,17 @@ One rule decides the level:
 
 **Why:** if retries raised alerts, the alerts would be noise and people would stop reading them.
 
-Logs carry identifiers, not contents.
+**Logs carry identifiers, not contents.**
 
 **Why:** the ids are enough to find the row, and no address or message body is written to the logs.
 
-Database errors are rewritten before they are printed or reported.
+**Database errors are rewritten before they are printed or reported.**
 
 **Why:** Postgres quotes the rejected values in its error message, so a duplicate key error can put a user's data into the logs. The message is replaced rather than filtered, keeping only the code, the constraint and the stack frames.
 
 ### Fail fast on configuration
 
-All environment variables are validated at startup.
+All environment variables are **validated at startup**.
 
 **Why:** a missing or contradictory setting stops the deployment immediately instead of failing later in production.
 
@@ -322,7 +522,6 @@ Shared by every implementation. Language-specific choices are in each folder.
 - **No user preferences or authentication.** The producer decides who receives what, and there is nothing to call but the health checks.
 - **Delivery is at least once.** If a send succeeds but recording it keeps failing, it can be sent again.
 - **Producers are not included.** The contracts are what they would use.
-- **Attachments are inside the envelope.** An object store with a key in the envelope is the better design and is not built yet.
 - **A broker outage can still lose messages.** The producer-side copy and the collector described under "When the broker itself is down" are not implemented, and this service has no lookup endpoint for them yet.
 
 ## Getting started
@@ -333,4 +532,4 @@ Start PostgreSQL, RabbitMQ and a test mail server:
 docker compose up -d
 ```
 
-Then follow the README of an implementation. Sent emails appear at http://localhost:8025.
+Then follow the README of an implementation: [TypeScript with NestJS](nestjs) or [Go](go). Both follow the same [specification](spec). Sent emails appear at http://localhost:8025.
